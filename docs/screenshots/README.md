@@ -7,4 +7,3 @@ Browser verification should save:
 - `inbox-mobile.png` at approximately 390×844.
 
 All screenshots show synthetic demo data and simulated-integration labels.
-

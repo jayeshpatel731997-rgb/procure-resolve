@@ -11,4 +11,3 @@ Failure and cancellation are explicit terminal/repair paths. Failed retryable ex
 5. Execution & Audit accepts only approved action versions, invokes simulated tools, records attempts, and verifies completion.
 
 The deterministic mock provider is default. The optional OpenAI provider uses current Agents SDK structured outputs behind the same contract and reports failures rather than silently falling back.
-

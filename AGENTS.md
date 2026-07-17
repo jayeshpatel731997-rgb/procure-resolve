@@ -6,4 +6,3 @@
 - Never commit secrets, direct work to `main`, require provider credentials for demo mode, or execute an action without exact payload approval and idempotency.
 - Treat all Phase 1 integrations as simulated and keep that label visible.
 - Update architecture, workflow, data, security, and demo documentation when their behavior changes.
-
