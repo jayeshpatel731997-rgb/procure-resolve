@@ -371,7 +371,7 @@ def execute_action(
         idempotency_key=key,
         status=result.status,
         input_payload=action.payload,
-        output_payload=result.model_dump() if result.status == "succeeded" else None,
+        output_payload=result.model_dump(),
         error=result.message if result.status == "failed" else None,
     )
     db.add(attempt)

@@ -1,3 +1,4 @@
+import hmac
 from datetime import UTC, datetime
 from typing import Annotated
 
@@ -11,6 +12,9 @@ from . import models as m
 from .config import get_settings
 from .database import Base, engine, get_db
 from .schemas import (
+    AgentApprovalRequestIn,
+    AgentDecisionIn,
+    AgentExecuteIn,
     ApprovalIn,
     CaseOut,
     EditIn,
@@ -47,6 +51,19 @@ app.add_middleware(
     allow_headers=["*"],
 )
 Db = Annotated[Session, Depends(get_db)]
+
+
+def require_gateway_key(
+    x_procure_resolve_gateway_key: Annotated[
+        str | None, Header(alias="X-ProcureResolve-Gateway-Key")
+    ] = None,
+):
+    if settings.gateway_auth_mode != "demo-service":
+        raise HTTPException(503, "Gateway authentication mode is not configured")
+    if not x_procure_resolve_gateway_key or not hmac.compare_digest(
+        x_procure_resolve_gateway_key, settings.gateway_service_key
+    ):
+        raise HTTPException(401, "Invalid gateway service credential")
 
 
 @app.exception_handler(ValueError)
@@ -398,3 +415,272 @@ def reset(db: Db):
         raise HTTPException(403, "Demo reset is disabled")
     reset_and_seed(db)
     return {"status": "seeded", "synthetic_cases": 8}
+
+
+GatewayAuth = Annotated[None, Depends(require_gateway_key)]
+
+
+def _public_recommendation(db: Session, case_id: str):
+    return db.scalar(
+        select(m.Recommendation)
+        .where(m.Recommendation.case_id == case_id)
+        .order_by(m.Recommendation.version.desc())
+    )
+
+
+def _agent_case_snapshot(db: Session, case: m.ProcurementCase):
+    supplier = db.get(m.Supplier, case.supplier_id)
+    rec = _public_recommendation(db, case.id)
+    approval = db.scalar(
+        select(m.ApprovalRequest)
+        .where(m.ApprovalRequest.case_id == case.id)
+        .order_by(m.ApprovalRequest.created_at.desc())
+    )
+    actions = list(db.scalars(select(m.ApprovedAction).where(m.ApprovedAction.case_id == case.id)))
+    return {
+        "case": CaseOut.model_validate(case),
+        "supplier": {"name": supplier.name if supplier else "Unknown"},
+        "evidence": [
+            EvidenceOut.model_validate(item)
+            for item in db.scalars(select(m.CaseEvidence).where(m.CaseEvidence.case_id == case.id))
+        ],
+        "recommendation": RecommendationOut.model_validate(rec) if rec else None,
+        "approval": (
+            {
+                "id": approval.id,
+                "status": approval.status,
+                "recommendation_id": approval.recommendation_id,
+                "payload_hash": approval.payload_hash,
+                "reason": approval.reason,
+            }
+            if approval
+            else None
+        ),
+        "approved_actions": [
+            {
+                "id": item.id,
+                "status": item.status,
+                "action_type": item.action_type,
+                "version": item.version,
+                "payload": item.payload,
+                "payload_hash": item.payload_hash,
+                "execution_result": item.execution_result,
+                "failure_information": item.failure_information,
+            }
+            for item in actions
+        ],
+        "simulated": True,
+        "correlation_id": case.correlation_id,
+    }
+
+
+@app.get("/api/agent/v1/cases", dependencies=[Depends(require_gateway_key)])
+def agent_cases(
+    db: Db,
+    q: str | None = Query(default=None, max_length=100),
+    severity: str | None = None,
+    state: str | None = None,
+    supplier: str | None = Query(default=None, max_length=100),
+    exception_type: str | None = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=50),
+):
+    stmt = select(m.ProcurementCase, m.Supplier).join(m.Supplier)
+    if q:
+        stmt = stmt.where(
+            or_(
+                m.ProcurementCase.title.ilike(f"%{q}%"),
+                m.ProcurementCase.reference.ilike(f"%{q}%"),
+                m.ProcurementCase.summary.ilike(f"%{q}%"),
+            )
+        )
+    if severity:
+        stmt = stmt.where(m.ProcurementCase.severity == severity)
+    if state:
+        stmt = stmt.where(m.ProcurementCase.workflow_state == state)
+    if supplier:
+        stmt = stmt.where(m.Supplier.name.ilike(f"%{supplier}%"))
+    if exception_type:
+        stmt = stmt.where(m.ProcurementCase.exception_type == exception_type)
+    total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+    rows = db.execute(
+        stmt.order_by(m.ProcurementCase.dollars_at_risk.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).all()
+    return {
+        "items": [
+            {**CaseOut.model_validate(case).model_dump(), "supplier_name": supplier_row.name}
+            for case, supplier_row in rows
+        ],
+        "page": page,
+        "page_size": page_size,
+        "total": total,
+    }
+
+
+@app.get("/api/agent/v1/cases/{case_id}", dependencies=[Depends(require_gateway_key)])
+def agent_case(case_id: str, db: Db):
+    return _agent_case_snapshot(db, case_or_404(db, case_id))
+
+
+@app.get("/api/agent/v1/cases/{case_id}/timeline", dependencies=[Depends(require_gateway_key)])
+def agent_timeline(case_id: str, db: Db):
+    case = case_or_404(db, case_id)
+    events = list(
+        db.scalars(
+            select(m.AuditEvent)
+            .where(m.AuditEvent.case_id == case.id)
+            .order_by(m.AuditEvent.created_at)
+        )
+    )
+    return {
+        "case_id": case.id,
+        "correlation_id": case.correlation_id,
+        "events": [
+            {
+                "id": event.id,
+                "event_type": event.event_type,
+                "actor": event.actor,
+                "created_at": event.created_at,
+                "details": event.details,
+            }
+            for event in events
+        ],
+    }
+
+
+@app.post("/api/agent/v1/cases/{case_id}/investigate", dependencies=[Depends(require_gateway_key)])
+def agent_investigate(case_id: str, db: Db):
+    case = case_or_404(db, case_id)
+    if case.workflow_state not in ("pending", "failed", "recommendation_ready"):
+        existing = _public_recommendation(db, case.id)
+        if existing:
+            return _agent_case_snapshot(db, case)
+    run_workflow(db, case, MockProvider())
+    return _agent_case_snapshot(db, case)
+
+
+@app.post(
+    "/api/agent/v1/cases/{case_id}/approval-requests", dependencies=[Depends(require_gateway_key)]
+)
+def agent_request_approval(case_id: str, data: AgentApprovalRequestIn, db: Db):
+    case = case_or_404(db, case_id)
+    rec = db.get(m.Recommendation, data.recommendation_id)
+    if not rec or rec.case_id != case.id or rec.version != data.recommendation_version:
+        raise HTTPException(409, "Recommendation version is stale or mismatched")
+    current = _public_recommendation(db, case.id)
+    if not current or current.id != rec.id:
+        raise HTTPException(409, "Only the current recommendation version may be approved")
+    if not hmac.compare_digest(rec.payload_hash, data.payload_hash):
+        raise HTTPException(409, "Recommendation payload hash does not match")
+    existing = db.scalar(
+        select(m.ApprovalRequest).where(
+            m.ApprovalRequest.recommendation_id == rec.id,
+            m.ApprovalRequest.status == "pending",
+        )
+    )
+    if not existing:
+        request_approval(rec.id, db)
+    return _agent_case_snapshot(db, case)
+
+
+@app.post(
+    "/api/agent/v1/approvals/{approval_id}/decision", dependencies=[Depends(require_gateway_key)]
+)
+def agent_decide(approval_id: str, data: AgentDecisionIn, db: Db):
+    req = db.get(m.ApprovalRequest, approval_id)
+    rec = db.get(m.Recommendation, data.recommendation_id)
+    if not req or not rec or req.recommendation_id != rec.id:
+        raise HTTPException(409, "Approval is not bound to this recommendation")
+    if rec.version != data.recommendation_version or not hmac.compare_digest(
+        rec.payload_hash, data.payload_hash
+    ):
+        raise HTTPException(409, "Recommendation version or payload is stale")
+    current = _public_recommendation(db, rec.case_id)
+    if not current or current.id != rec.id:
+        raise HTTPException(409, "Approval refers to a stale recommendation version")
+    if data.buyer_email != settings.gateway_buyer_email:
+        raise HTTPException(403, "Demo buyer is not authorized")
+    if data.decision == "reject":
+        if not data.rejection_reason:
+            raise HTTPException(422, "Rejection reason is required")
+        reject(approval_id, RejectIn(reason=data.rejection_reason), db)
+    elif data.decision == "edit":
+        if not data.edited_actions:
+            raise HTTPException(422, "Edited actions are required")
+        new_rec = edit(rec.id, EditIn(actions=data.edited_actions), db)
+        case = case_or_404(db, new_rec.case_id)
+        req.status = "superseded"
+        req.reason = "A buyer edit created a new recommendation version"
+        transition(case, m.WorkflowState.RECOMMENDATION_READY)
+        audit(
+            db,
+            case,
+            "approval_superseded",
+            actor="demo:maya",
+            details={"approval_request_id": req.id, "new_recommendation_id": new_rec.id},
+        )
+        db.commit()
+        return _agent_case_snapshot(db, case)
+    else:
+        approve(approval_id, ApprovalIn(), db)
+    return _agent_case_snapshot(db, case_or_404(db, req.case_id))
+
+
+@app.post("/api/agent/v1/actions/execute", dependencies=[Depends(require_gateway_key)])
+def agent_execute(
+    data: AgentExecuteIn,
+    db: Db,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=8, max_length=120)],
+):
+    action = db.get(m.ApprovedAction, data.approved_action_id)
+    if not action or action.version != data.recommendation_version:
+        raise HTTPException(409, "Approved action version is stale or mismatched")
+    if not hmac.compare_digest(action.payload_hash, data.payload_hash):
+        raise HTTPException(409, "Approved payload hash does not match")
+    if action.payload != data.payload:
+        raise HTTPException(409, "Execution payload differs from approved payload")
+    attempt = execute_action(db, action, idempotency_key, SimulatedTools())
+    snapshot = _agent_case_snapshot(db, case_or_404(db, action.case_id))
+    return {
+        **snapshot,
+        "attempt": {
+            "attempt_id": attempt.id,
+            "status": attempt.status,
+            "simulated": attempt.simulated,
+            "retryable": bool(attempt.output_payload and attempt.output_payload.get("retryable")),
+            "idempotency_key": attempt.idempotency_key,
+            "correlation_id": snapshot["correlation_id"],
+        },
+    }
+
+
+@app.post("/api/agent/v1/actions/retry", dependencies=[Depends(require_gateway_key)])
+def agent_retry(
+    data: AgentExecuteIn,
+    db: Db,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=8, max_length=120)],
+):
+    action = db.get(m.ApprovedAction, data.approved_action_id)
+    existing = db.scalar(
+        select(m.ExecutionAttempt).where(m.ExecutionAttempt.idempotency_key == idempotency_key)
+    )
+    if existing:
+        if not action or existing.approved_action_id != action.id:
+            raise HTTPException(409, "Idempotency key belongs to a different action")
+        return agent_execute(data, db, idempotency_key)
+    if not action or action.status != "failed":
+        raise HTTPException(409, "Only a previously failed approved action may be retried")
+    last_attempt = db.scalar(
+        select(m.ExecutionAttempt)
+        .where(m.ExecutionAttempt.approved_action_id == action.id)
+        .order_by(m.ExecutionAttempt.attempt_number.desc())
+    )
+    if (
+        not last_attempt
+        or not last_attempt.output_payload
+        or not last_attempt.output_payload.get("retryable")
+    ):
+        raise HTTPException(409, "The previous execution failure is not retryable")
+    return agent_execute(data, db, idempotency_key)

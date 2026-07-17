@@ -9,6 +9,9 @@ class Settings(BaseSettings):
     agent_provider: str = "mock"
     openai_model: str = "gpt-5-mini"
     demo_mode: bool = True
+    gateway_auth_mode: str = "demo-service"
+    gateway_service_key: str = "procure-resolve-demo-gateway"
+    gateway_buyer_email: str = "maya.chen@procure-resolve.demo"
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     @property

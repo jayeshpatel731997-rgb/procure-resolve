@@ -1,0 +1,2 @@
+import { defineConfig, devices } from "@playwright/test";
+export default defineConfig({testDir:"tests/e2e",workers:1,use:{baseURL:"http://127.0.0.1:4174",trace:"retain-on-failure"},webServer:{command:"pnpm dev",port:4174,reuseExistingServer:false},projects:[{name:"embedded-desktop",use:{...devices["Desktop Chrome"],viewport:{width:900,height:700}}},{name:"compact-mobile",use:{...devices["Desktop Chrome"],viewport:{width:390,height:700}}}]});

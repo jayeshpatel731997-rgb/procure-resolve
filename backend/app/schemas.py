@@ -96,3 +96,23 @@ class ErrorDetail(BaseModel):
 
 class ErrorEnvelope(BaseModel):
     error: ErrorDetail
+
+
+class AgentApprovalRequestIn(BaseModel):
+    recommendation_id: str = Field(min_length=1, max_length=64)
+    recommendation_version: int = Field(ge=1)
+    payload_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class AgentDecisionIn(AgentApprovalRequestIn):
+    decision: Literal["approve", "reject", "edit"]
+    buyer_email: str = Field(min_length=3, max_length=255)
+    rejection_reason: str | None = Field(default=None, min_length=3, max_length=500)
+    edited_actions: list[dict[str, Any]] | None = Field(default=None, min_length=1, max_length=10)
+
+
+class AgentExecuteIn(BaseModel):
+    approved_action_id: str = Field(min_length=1, max_length=64)
+    recommendation_version: int = Field(ge=1)
+    payload_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
+    payload: dict[str, Any]
