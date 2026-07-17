@@ -227,3 +227,8 @@ frontend/vite.config.js
 frontend/vite.config.d.ts
 *.db
 *.db-journal
+apps/chatgpt-app/node_modules/
+apps/chatgpt-app/dist/
+apps/chatgpt-app/dist-server/
+apps/chatgpt-app/playwright-report/
+apps/chatgpt-app/test-results/

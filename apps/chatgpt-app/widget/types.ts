@@ -1,0 +1,6 @@
+export type CaseItem = { id:string; title:string; severity:string; supplier_name?:string; exception_type:string; dollars_at_risk:number; workflow_state:string; reference:string; confidence:number; summary:string; correlation_id:string };
+export type Evidence = { id:string; title:string; content:string; source:string; status:string; evidence_type:string };
+export type Recommendation = { id:string; version:number; summary:string; actions:Record<string,unknown>[]; communication:{subject?:string;body?:string;recipient?:string}; payload_hash:string };
+export type CaseSnapshot = { case:CaseItem; supplier:{name:string}; evidence:Evidence[]; recommendation:Recommendation|null; approval:{id:string;status:string;recommendation_id:string;payload_hash?:string;reason?:string}|null; approved_actions:Array<{id:string;status:string;action_type:string;version:number;payload:Record<string,unknown>;payload_hash:string;execution_result?:Record<string,unknown>;failure_information?:string}>; simulated:boolean; correlation_id:string };
+export type ToolEnvelope = { view:string; data:any; simulated:boolean; correlation_id?:string };
+export type ToolCaller = (name:string,args:Record<string,unknown>)=>Promise<ToolEnvelope>;
